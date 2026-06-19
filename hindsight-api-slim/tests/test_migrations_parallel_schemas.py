@@ -31,6 +31,14 @@ def record_steps(monkeypatch):
     monkeypatch.setattr(migrations, "ensure_embedding_dimension", make("embedding_dimension"))
     monkeypatch.setattr(migrations, "ensure_vector_extension", make("vector_extension"))
     monkeypatch.setattr(migrations, "ensure_text_search_extension", make("text_search_extension"))
+    # The phase-2 bulk pre-filters would hit a real database; stub them to mark
+    # every schema as needing reconcile so the ensure_* steps are exercised here.
+    monkeypatch.setattr(
+        migrations, "filter_schemas_needing_vector_reconcile", lambda _url, schemas, *a, **k: list(schemas)
+    )
+    monkeypatch.setattr(
+        migrations, "filter_schemas_needing_text_search_reconcile", lambda _url, schemas, *a, **k: list(schemas)
+    )
     return calls
 
 
@@ -46,15 +54,47 @@ def test_sequential_runs_all_steps_in_order_per_schema(record_steps):
         concurrency=1,
         embedding_dimension=768,
     )
-    # Each schema: migrate -> embedding dim -> vector ext -> text-search ext.
+    # Phase 1 migrates (+ embedding dim) every schema; phase 2 then reconciles
+    # the extension shape (vector ext -> text-search ext) for the schemas the
+    # bulk pre-filter flagged (here: all of them).
     assert record_steps == [
         ("run_migrations", "a"),
         ("embedding_dimension", "a"),
-        ("vector_extension", "a"),
-        ("text_search_extension", "a"),
         ("run_migrations", "b"),
         ("embedding_dimension", "b"),
+        ("vector_extension", "a"),
+        ("text_search_extension", "a"),
         ("vector_extension", "b"),
+        ("text_search_extension", "b"),
+    ]
+
+
+def test_skips_reconcile_for_schemas_already_current(monkeypatch):
+    """Phase 2 only ensures schemas the bulk pre-filter returns as candidates."""
+    calls: list[tuple[str, str]] = []
+
+    def make(step):
+        def _step(database_url, *args, schema=None, **kwargs):
+            calls.append((step, schema))
+
+        return _step
+
+    monkeypatch.setattr(migrations, "run_migrations", make("run_migrations"))
+    monkeypatch.setattr(migrations, "ensure_vector_extension", make("vector_extension"))
+    monkeypatch.setattr(migrations, "ensure_text_search_extension", make("text_search_extension"))
+    # "a" needs only a vector reconcile, "b" only a text reconcile, "c" neither.
+    monkeypatch.setattr(migrations, "filter_schemas_needing_vector_reconcile", lambda _url, schemas, *a, **k: ["a"])
+    monkeypatch.setattr(
+        migrations, "filter_schemas_needing_text_search_reconcile", lambda _url, schemas, *a, **k: ["b"]
+    )
+
+    migrations.run_migrations_for_schemas("postgresql://x/db", ["a", "b", "c"], concurrency=1)
+
+    assert calls == [
+        ("run_migrations", "a"),
+        ("run_migrations", "b"),
+        ("run_migrations", "c"),
+        ("vector_extension", "a"),
         ("text_search_extension", "b"),
     ]
 
@@ -89,6 +129,8 @@ def test_parallel_fans_out_across_schemas(monkeypatch):
     monkeypatch.setattr(migrations, "ensure_embedding_dimension", lambda *a, **k: None)
     monkeypatch.setattr(migrations, "ensure_vector_extension", lambda *a, **k: None)
     monkeypatch.setattr(migrations, "ensure_text_search_extension", lambda *a, **k: None)
+    monkeypatch.setattr(migrations, "filter_schemas_needing_vector_reconcile", lambda _url, schemas, *a, **k: [])
+    monkeypatch.setattr(migrations, "filter_schemas_needing_text_search_reconcile", lambda _url, schemas, *a, **k: [])
     # Run the parallel branch in-process so the monkeypatched steps are visible.
     monkeypatch.setattr(
         migrations,
@@ -138,8 +180,9 @@ def test_parallel_aggregates_per_schema_failures(monkeypatch):
     assert "2 of 4" in message
 
 
-def test_worker_is_picklable():
-    """ProcessPoolExecutor requires the worker to be importable/picklable."""
+def test_workers_are_picklable():
+    """ProcessPoolExecutor requires the workers to be importable/picklable."""
     import pickle
 
     pickle.loads(pickle.dumps(migrations._migrate_one_schema_pg))
+    pickle.loads(pickle.dumps(migrations._reconcile_extensions_one_schema_pg))

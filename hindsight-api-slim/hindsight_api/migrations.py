@@ -20,13 +20,15 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script.revision import ResolutionError
 from alembic.util.exc import CommandError
-from sqlalchemy import Connection, create_engine, text
+from sqlalchemy import Connection, bindparam, create_engine, text
 from sqlalchemy.pool import NullPool
 
 from ._pg_search import normalize_pg_search_tokenizer, pg_search_bm25_columns
@@ -1143,6 +1145,267 @@ def ensure_text_search_extension(
         logger.info(f"Successfully migrated text search to {text_search_extension}")
 
 
+# ---------------------------------------------------------------------------
+# Bulk pre-filters for the post-migration extension reconcile.
+#
+# ensure_vector_extension / ensure_text_search_extension are no-ops for a schema
+# whose indexes/columns already match the configured backend, but each call still
+# opens a fresh connection and runs ~9 metadata queries. Across tens of thousands
+# of tenant schemas that per-schema probe dominated the migration job and timed
+# out Helm pre-upgrade hooks. These helpers answer, in ONE connection with a
+# handful of catalog-wide queries, "which schemas are NOT already at the target
+# shape?" so the caller reconciles only those (typically 0 in steady state).
+#
+# Conservative by construction: a schema is dropped from the candidate list only
+# when we can prove ensure_* would be a no-op. Anything ambiguous (unknown state,
+# missing index, a table that exists without the expected artifact) stays a
+# candidate and falls through to the full per-schema ensure_*, so we never
+# silently skip real reconcile work.
+_VECTOR_TABLES = ("memory_units", "learnings", "pinned_reflections")
+_TEXT_SEARCH_TABLES = ("memory_units", "reflections")
+
+
+@dataclass(frozen=True)
+class _TextIndexState:
+    """The access method + definition of a table's text-search index."""
+
+    am: str
+    indexdef: str
+
+
+def _tables_by_schema(conn: Connection, table_names: tuple[str, ...]) -> dict[str, set[str]]:
+    """Map schema -> set of the given base tables that exist in it (one query)."""
+    rows = conn.execute(
+        text(
+            "SELECT n.nspname, c.relname "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind = 'r' AND c.relname IN :tables"
+        ).bindparams(bindparam("tables", expanding=True)),
+        {"tables": list(table_names)},
+    ).fetchall()
+    out: dict[str, set[str]] = {}
+    for schema, table in rows:
+        out.setdefault(schema, set()).add(table)
+    return out
+
+
+def _embedding_index_ams_by_schema(conn: Connection, table_names: tuple[str, ...]) -> dict[str, dict[str, set[str]]]:
+    """Map schema -> table -> set of access methods of its global embedding index(es)."""
+    rows = conn.execute(
+        text(
+            "SELECT n.nspname, t.relname, am.amname "
+            "FROM pg_index i "
+            "JOIN pg_class idx ON idx.oid = i.indexrelid "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "JOIN pg_am am ON am.oid = idx.relam "
+            "WHERE t.relname IN :tables AND idx.relname LIKE '%embedding%'"
+        ).bindparams(bindparam("tables", expanding=True)),
+        {"tables": list(table_names)},
+    ).fetchall()
+    out: dict[str, dict[str, set[str]]] = {}
+    for schema, table, am in rows:
+        out.setdefault(schema, {}).setdefault(table, set()).add(am)
+    return out
+
+
+def _schemas_with_per_bank_vector_indexes(conn: Connection) -> set[str]:
+    """Return schemas whose memory_units has per-bank partial vector indexes.
+
+    Mirrors the ``idx_mu_emb_%`` probe in ensure_vector_extension: for per-bank
+    backends a populated bank carries no GLOBAL memory_units embedding index, so
+    the presence of per-bank indexes is what makes the reconcile a no-op.
+    """
+    rows = conn.execute(
+        text(
+            "SELECT DISTINCT n.nspname "
+            "FROM pg_index i "
+            "JOIN pg_class idx ON idx.oid = i.indexrelid "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE t.relname = 'memory_units' AND idx.relname LIKE 'idx_mu_emb_%'"
+        )
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def _vector_schema_is_current(
+    *,
+    existing_tables: set[str],
+    embedding_index_ams: dict[str, set[str]],
+    has_per_bank_indexes: bool,
+    target_index_type: str,
+    uses_per_bank: bool,
+) -> bool:
+    """Return True iff ensure_vector_extension would be a no-op for this schema.
+
+    Mirrors ensure_vector_extension's no-op conditions exactly: a global embedding
+    index whose access method matches the target is current; absent a global index,
+    memory_units is current only when the backend uses per-bank indexes and they
+    exist. Any other shape (wrong/mixed access method, or a missing index that the
+    reconcile would create) is treated as needing work.
+    """
+    for table in _VECTOR_TABLES:
+        if table not in existing_tables:
+            continue
+        ams = embedding_index_ams.get(table, set())
+        if ams:
+            if ams != {target_index_type}:
+                return False
+        elif table == "memory_units" and uses_per_bank and has_per_bank_indexes:
+            continue
+        else:
+            return False
+    return True
+
+
+def _text_schema_is_current(
+    *,
+    existing_tables: set[str],
+    column_types: dict[str, str],
+    index_states: dict[str, _TextIndexState],
+    target_column_type: str,
+    target_index_type: str,
+    want_pg_search: bool,
+) -> bool:
+    """Return True iff ensure_text_search_extension would be a no-op for this schema.
+
+    Mirrors ensure_text_search_extension: the search_vector column type and the
+    text-search index access method must both match the target, and for the
+    text/bm25 case the index's ``key_field`` reloption must agree on whether the
+    backend is pg_search (vs pg_textsearch).
+    """
+    for table in _TEXT_SEARCH_TABLES:
+        if table not in existing_tables:
+            continue
+        if column_types.get(table) != target_column_type:
+            return False
+        state = index_states.get(table)
+        if state is None or state.am != target_index_type:
+            return False
+        if target_index_type == "bm25" and target_column_type == "text":
+            current_is_pg_search = "key_field" in state.indexdef
+            if current_is_pg_search != want_pg_search:
+                return False
+    return True
+
+
+def filter_schemas_needing_vector_reconcile(
+    database_url: str,
+    schemas: list[str],
+    vector_extension: str = "pgvector",
+) -> list[str]:
+    """Return the subset of ``schemas`` whose vector indexes are NOT provably
+    already at the configured backend, preserving input order.
+
+    Replaces the per-schema connect-and-probe in the ensure loop with one
+    connection + a few catalog-wide queries. Schemas omitted from the result are
+    guaranteed no-ops for ensure_vector_extension; everything ambiguous is kept.
+    """
+    if not schemas:
+        return []
+
+    engine = create_engine(to_libpq_url(database_url), poolclass=NullPool)
+    try:
+        with engine.connect() as conn:
+            target_ext = _detect_vector_extension(conn, vector_extension)
+            target_index_type = index_type_keyword(target_ext)
+            uses_per_bank = uses_per_bank_vector_indexes(target_ext)
+            existing = _tables_by_schema(conn, _VECTOR_TABLES)
+            index_ams = _embedding_index_ams_by_schema(conn, _VECTOR_TABLES)
+            per_bank = _schemas_with_per_bank_vector_indexes(conn)
+    finally:
+        engine.dispose()
+
+    return [
+        schema
+        for schema in schemas
+        if not _vector_schema_is_current(
+            existing_tables=existing.get(schema, set()),
+            embedding_index_ams=index_ams.get(schema, {}),
+            has_per_bank_indexes=schema in per_bank,
+            target_index_type=target_index_type,
+            uses_per_bank=uses_per_bank,
+        )
+    ]
+
+
+def filter_schemas_needing_text_search_reconcile(
+    database_url: str,
+    schemas: list[str],
+    text_search_extension: str = "native",
+) -> list[str]:
+    """Return the subset of ``schemas`` whose text-search column/index is NOT
+    provably already at the configured backend, preserving input order.
+
+    One connection + a few catalog-wide queries replace the per-schema probe.
+    Schemas omitted are guaranteed no-ops for ensure_text_search_extension.
+    """
+    if not schemas:
+        return []
+
+    # Target column/index shape — mirrors ensure_text_search_extension.
+    if text_search_extension == "vchord":
+        target_column_type, target_index_type = "bm25vector", "bm25"
+    elif text_search_extension in ("pg_textsearch", "pg_search"):
+        target_column_type, target_index_type = "text", "bm25"
+    elif text_search_extension == "pgroonga":
+        target_column_type, target_index_type = "text", "pgroonga"
+    else:  # native
+        target_column_type, target_index_type = "tsvector", "gin"
+    want_pg_search = text_search_extension == "pg_search"
+
+    engine = create_engine(to_libpq_url(database_url), poolclass=NullPool)
+    try:
+        with engine.connect() as conn:
+            existing = _tables_by_schema(conn, _TEXT_SEARCH_TABLES)
+            column_rows = conn.execute(
+                text(
+                    "SELECT n.nspname, c.relname, ty.typname "
+                    "FROM pg_attribute a "
+                    "JOIN pg_class c ON c.oid = a.attrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "JOIN pg_type ty ON ty.oid = a.atttypid "
+                    "WHERE a.attname = 'search_vector' AND NOT a.attisdropped AND c.relname IN :tables"
+                ).bindparams(bindparam("tables", expanding=True)),
+                {"tables": list(_TEXT_SEARCH_TABLES)},
+            ).fetchall()
+            index_rows = conn.execute(
+                text(
+                    "SELECT n.nspname, t.relname, am.amname, pg_get_indexdef(idx.oid) "
+                    "FROM pg_index i "
+                    "JOIN pg_class idx ON idx.oid = i.indexrelid "
+                    "JOIN pg_class t ON t.oid = i.indrelid "
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    "JOIN pg_am am ON am.oid = idx.relam "
+                    "WHERE t.relname IN :tables AND idx.relname LIKE '%text_search%'"
+                ).bindparams(bindparam("tables", expanding=True)),
+                {"tables": list(_TEXT_SEARCH_TABLES)},
+            ).fetchall()
+    finally:
+        engine.dispose()
+
+    columns: dict[str, dict[str, str]] = {}
+    for schema, table, typname in column_rows:
+        columns.setdefault(schema, {})[table] = typname
+    indexes: dict[str, dict[str, _TextIndexState]] = {}
+    for schema, table, am, indexdef in index_rows:
+        indexes.setdefault(schema, {})[table] = _TextIndexState(am=am, indexdef=indexdef or "")
+
+    return [
+        schema
+        for schema in schemas
+        if not _text_schema_is_current(
+            existing_tables=existing.get(schema, set()),
+            column_types=columns.get(schema, {}),
+            index_states=indexes.get(schema, {}),
+            target_column_type=target_column_type,
+            target_index_type=target_index_type,
+            want_pg_search=want_pg_search,
+        )
+    ]
+
+
 def _migrate_one_schema_pg(
     database_url: str,
     schema: str,
@@ -1150,17 +1413,15 @@ def _migrate_one_schema_pg(
     migration_database_url: str | None,
     embedding_dimension: int | None,
     vector_extension: str,
-    text_search_extension: str,
-    pg_search_tokenizer: str | None,
-    ensure_extensions: bool,
 ) -> str:
-    """Run migrations + post-migration extension setup for a SINGLE PG schema.
+    """Run alembic migrations (+ embedding-dimension sync) for a SINGLE PG schema.
 
     Module-level (not a closure) so it is picklable and can run inside a
-    ``ProcessPoolExecutor`` worker. The steps run strictly in order — this is
-    the per-tenant sequential unit; parallelism happens only *across* schemas.
-    Returns the schema name on success; raises on the first failing step so the
-    caller can attribute the failure back to this schema.
+    ``ProcessPoolExecutor`` worker. The extension reconcile (vector / text-search
+    index shape) is NOT done here — it is batch-prefiltered and handled in a
+    second phase by ``run_migrations_for_schemas`` so we don't open a fresh
+    connection per schema just to discover there is nothing to do. Returns the
+    schema name on success; raises on the first failing step.
     """
     run_migrations(database_url, schema=schema, migration_database_url=migration_database_url)
     if embedding_dimension is not None:
@@ -1170,8 +1431,28 @@ def _migrate_one_schema_pg(
             schema=schema,
             vector_extension=vector_extension,
         )
-    if ensure_extensions:
+    return schema
+
+
+def _reconcile_extensions_one_schema_pg(
+    database_url: str,
+    schema: str,
+    *,
+    do_vector: bool,
+    do_text: bool,
+    vector_extension: str,
+    text_search_extension: str,
+    pg_search_tokenizer: str | None,
+) -> str:
+    """Reconcile a SINGLE schema's vector / text-search index shape to config.
+
+    Module-level (picklable) so it can run in a ``ProcessPoolExecutor`` worker.
+    ``do_vector`` / ``do_text`` come from the bulk pre-filters, so a schema that
+    is already current for one backend skips that ensure entirely.
+    """
+    if do_vector:
         ensure_vector_extension(database_url, vector_extension=vector_extension, schema=schema)
+    if do_text:
         ensure_text_search_extension(
             database_url,
             text_search_extension=text_search_extension,
@@ -1199,6 +1480,50 @@ def _make_migration_executor(max_workers: int):
     return ProcessPoolExecutor(max_workers=max_workers, mp_context=multiprocessing.get_context("spawn"))
 
 
+def _dispatch_per_schema(
+    worker: Callable[..., str],
+    database_url: str,
+    schemas: list[str],
+    kwargs_for: Callable[[str], dict],
+    *,
+    concurrency: int,
+    action: str,
+) -> None:
+    """Run ``worker(database_url, schema, **kwargs_for(schema))`` for each schema.
+
+    Inline (in-process) when the effective concurrency is 1 — the common
+    single-tenant / dev case — else fanned out across a spawn-based process pool.
+    Per-schema failures are collected and re-raised together so one bad tenant
+    does not hide the status of the others. ``action`` only labels log/error text.
+    """
+    if not schemas:
+        return
+
+    effective = max(1, min(concurrency, len(schemas)))
+    if effective == 1:
+        for schema in schemas:
+            worker(database_url, schema, **kwargs_for(schema))
+        return
+
+    logger.info("Running %s for %d schema(s) with concurrency=%d", action, len(schemas), effective)
+    errors: dict[str, BaseException] = {}
+    with _make_migration_executor(effective) as executor:
+        futures = {executor.submit(worker, database_url, schema, **kwargs_for(schema)): schema for schema in schemas}
+        for future in futures:
+            schema = futures[future]
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 — aggregate per-schema, re-raise below
+                errors[schema] = exc
+                logger.error("Failed to %s schema '%s': %s", action, schema, exc)
+
+    if errors:
+        failed = ", ".join(sorted(errors))
+        raise RuntimeError(
+            f"Database migrations failed for {len(errors)} of {len(schemas)} schema(s): {failed}"
+        ) from next(iter(errors.values()))
+
+
 def run_migrations_for_schemas(
     database_url: str,
     schemas: list[str],
@@ -1213,14 +1538,22 @@ def run_migrations_for_schemas(
 ) -> None:
     """Run PostgreSQL migrations for many schemas, up to ``concurrency`` at once.
 
-    Within a schema the work is always sequential (migrate → embedding dim →
-    vector ext → text-search ext). Across schemas, when ``concurrency > 1`` each
-    schema is migrated in its OWN process: Alembic's ``command.upgrade()`` relies
-    on non-thread-safe module-level globals (serialized in-process by
-    ``_alembic_lock``), so threads would gain nothing — separate interpreters
-    each get a clean Alembic context. Per-schema advisory locks
-    (``_get_schema_lock_id``) keep concurrent processes from colliding on the
+    Two phases. **Phase 1** migrates (+ syncs embedding dimension) every schema;
+    when ``concurrency > 1`` each schema runs in its OWN process, because Alembic's
+    ``command.upgrade()`` relies on non-thread-safe module-level globals
+    (serialized in-process by ``_alembic_lock``), so threads would gain nothing —
+    separate interpreters each get a clean Alembic context. Per-schema advisory
+    locks (``_get_schema_lock_id``) keep concurrent processes from colliding on the
     same schema across replicas.
+
+    **Phase 2** (when ``ensure_extensions``) reconciles each schema's vector /
+    text-search index shape to the configured backend. Rather than open a fresh
+    connection and run ~9 metadata queries per schema (the loop that made this
+    O(tenants) and timed out Helm pre-upgrade hooks at ~20k tenants), two bulk
+    catalog queries pre-filter to just the schemas that are not already current —
+    typically none in a steady-state deploy. The filter runs AFTER phase 1 so
+    freshly-migrated / renamed tables are reflected. Anything ambiguous falls
+    through to the full per-schema ensure_*, so we never silently skip work.
 
     ``database_url`` must already be resolved (e.g. an embedded ``pg0`` instance
     started in the parent) — workers receive it verbatim and only connect.
@@ -1231,39 +1564,47 @@ def run_migrations_for_schemas(
     if not schemas:
         return
 
-    worker_kwargs = dict(
-        migration_database_url=migration_database_url,
-        embedding_dimension=embedding_dimension,
-        vector_extension=vector_extension,
-        text_search_extension=text_search_extension,
-        pg_search_tokenizer=pg_search_tokenizer,
-        ensure_extensions=ensure_extensions,
+    # Phase 1: migrate + embedding-dimension sync for every schema.
+    _dispatch_per_schema(
+        _migrate_one_schema_pg,
+        database_url,
+        schemas,
+        lambda schema: dict(
+            migration_database_url=migration_database_url,
+            embedding_dimension=embedding_dimension,
+            vector_extension=vector_extension,
+        ),
+        concurrency=concurrency,
+        action="migrate",
     )
 
-    effective = max(1, min(concurrency, len(schemas)))
-    if effective == 1:
-        # Inline, in-process — no subprocess overhead for the common single
-        # tenant / sequential case (and keeps embedded pg0 dev simple).
-        for schema in schemas:
-            _migrate_one_schema_pg(database_url, schema, **worker_kwargs)
+    if not ensure_extensions:
         return
 
-    logger.info("Migrating %d schema(s) with concurrency=%d", len(schemas), effective)
-    errors: dict[str, BaseException] = {}
-    with _make_migration_executor(effective) as executor:
-        futures = {
-            executor.submit(_migrate_one_schema_pg, database_url, schema, **worker_kwargs): schema for schema in schemas
-        }
-        for future in futures:
-            schema = futures[future]
-            try:
-                future.result()
-            except Exception as exc:  # noqa: BLE001 — aggregate per-schema, re-raise below
-                errors[schema] = exc
-                logger.error("Migration failed for schema '%s': %s", schema, exc)
+    # Phase 2: reconcile only the schemas not already at the configured backend.
+    vector_targets = set(filter_schemas_needing_vector_reconcile(database_url, schemas, vector_extension))
+    text_targets = set(filter_schemas_needing_text_search_reconcile(database_url, schemas, text_search_extension))
+    reconcile = [schema for schema in schemas if schema in vector_targets or schema in text_targets]
+    logger.info(
+        "Extension reconcile: %d/%d schema(s) already current (skipped); "
+        "vector ensure for %d, text-search ensure for %d",
+        len(schemas) - len(reconcile),
+        len(schemas),
+        len(vector_targets),
+        len(text_targets),
+    )
 
-    if errors:
-        failed = ", ".join(sorted(errors))
-        raise RuntimeError(
-            f"Database migrations failed for {len(errors)} of {len(schemas)} schema(s): {failed}"
-        ) from next(iter(errors.values()))
+    _dispatch_per_schema(
+        _reconcile_extensions_one_schema_pg,
+        database_url,
+        reconcile,
+        lambda schema: dict(
+            do_vector=schema in vector_targets,
+            do_text=schema in text_targets,
+            vector_extension=vector_extension,
+            text_search_extension=text_search_extension,
+            pg_search_tokenizer=pg_search_tokenizer,
+        ),
+        concurrency=concurrency,
+        action="reconcile extensions for",
+    )

@@ -400,6 +400,13 @@ async def test_run_migration_without_schema_discovers_and_deduplicates_schemas(m
     monkeypatch.setattr(migrations_module, "run_migrations", fake_run_migrations)
     monkeypatch.setattr(migrations_module, "ensure_vector_extension", fake_ensure_vector_extension)
     monkeypatch.setattr(migrations_module, "ensure_text_search_extension", fake_ensure_text_search_extension)
+    # Phase-2 pre-filters would hit a real DB; mark every schema as needing reconcile.
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_vector_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_text_search_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
 
     schemas = await admin_cli._run_migration("postgresql://test")
 
@@ -471,6 +478,13 @@ async def test_run_migration_without_schema_runs_optional_post_migration_hooks(m
     monkeypatch.setattr(migrations_module, "ensure_embedding_dimension", fake_ensure_embedding_dimension)
     monkeypatch.setattr(migrations_module, "ensure_vector_extension", fake_ensure_vector_extension)
     monkeypatch.setattr(migrations_module, "ensure_text_search_extension", fake_ensure_text_search_extension)
+    # Phase-2 pre-filters would hit a real DB; mark every schema as needing reconcile.
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_vector_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_text_search_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
 
     schemas = await admin_cli._run_migration(
         "postgresql://test",
@@ -540,6 +554,13 @@ async def test_run_migration_with_schema_only_runs_requested_schema(monkeypatch)
     monkeypatch.setattr(migrations_module, "run_migrations", fake_run_migrations)
     monkeypatch.setattr(migrations_module, "ensure_vector_extension", fake_ensure_vector_extension)
     monkeypatch.setattr(migrations_module, "ensure_text_search_extension", fake_ensure_text_search_extension)
+    # Phase-2 pre-filters would hit a real DB; mark every schema as needing reconcile.
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_vector_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
+    monkeypatch.setattr(
+        migrations_module, "filter_schemas_needing_text_search_reconcile", lambda _u, schemas, *a, **k: list(schemas)
+    )
 
     schemas = await admin_cli._run_migration("postgresql://test", schema="tenant_demo")
 
